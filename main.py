@@ -161,6 +161,22 @@ def _is_backup_for(item: Path, stem: str, suffix: str) -> bool:
     return bool(_BACKUP_STAMP_RE.match(stamp))
 
 
+def _touch_newer(target: Path, previous_mtime: float | None) -> None:
+    """确保写入/撤销后的 mtime 严格大于旧值，避免粗粒度时间戳下增量索引与 WebDAV 同步漏检。"""
+    if previous_mtime is None:
+        return
+    try:
+        current = target.stat().st_mtime
+    except OSError:
+        return
+    if current <= previous_mtime:
+        bumped = max(time.time(), previous_mtime + 0.001)
+        try:
+            os.utime(target, (bumped, bumped))
+        except OSError:
+            pass
+
+
 @register(
     PLUGIN_NAME,
     "maolbsMd",
@@ -884,11 +900,13 @@ class ObsidianSyncPlugin(Star):
             return None
         latest = backups[0]
         target.parent.mkdir(parents=True, exist_ok=True)
+        previous_mtime = target.stat().st_mtime if target.is_file() else None
         self._snapshot(target)
         temp = target.with_name(f".{target.name}.restore-{os.getpid()}-{secrets.token_hex(4)}")
         try:
-            shutil.copy2(latest, temp)
+            shutil.copyfile(latest, temp)
             os.replace(temp, target)
+            _touch_newer(target, previous_mtime)
         finally:
             temp.unlink(missing_ok=True)
         return latest
@@ -922,6 +940,7 @@ class ObsidianSyncPlugin(Star):
 
     def _write_note_sync(self, target: Path, text: str, mode: str) -> str:
         target.parent.mkdir(parents=True, exist_ok=True)
+        previous_mtime = target.stat().st_mtime if target.is_file() else None
         if mode == "append":
             existing_size = target.stat().st_size if target.is_file() else 0
             needs_gap = existing_size > 0
@@ -931,12 +950,14 @@ class ObsidianSyncPlugin(Star):
             backup = self._snapshot(target)
             with open(target, "a", encoding="utf-8") as handle:
                 handle.write(payload)
+            _touch_newer(target, previous_mtime)
         else:
             backup = self._snapshot(target)
             temp = target.with_name(f".{target.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
             try:
                 temp.write_text(text + "\n", encoding="utf-8")
                 os.replace(temp, target)
+                _touch_newer(target, previous_mtime)
             finally:
                 temp.unlink(missing_ok=True)
         return backup
