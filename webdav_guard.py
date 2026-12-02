@@ -43,6 +43,15 @@ def _forbidden(start_response, reason: str):
     return [body]
 
 
+def _path_variants(raw: str) -> tuple[str, ...]:
+    """同时检查原始路径与 URL 解码路径，兼顾 PEP 3333 已解码值与单/双重编码请求。"""
+    text = raw or "/"
+    decoded = unquote(text)
+    if decoded == text:
+        return (text,)
+    return (text, decoded)
+
+
 class DavGuard:
     """路径越界、只读模式与危险写入保护。"""
 
@@ -51,21 +60,33 @@ class DavGuard:
         self.root = Path(root)
         self.read_only = read_only
 
+    def _is_path_within(self, path: str) -> bool:
+        normalized = path.replace("\\", "/").lstrip("/")
+        return is_within(self.root, Path(os.path.join(str(self.root), normalized)))
+
     def __call__(self, environ, start_response):
-        path = unquote(environ.get("PATH_INFO") or "/")
-        if not is_within(self.root, os.path.join(str(self.root), path.lstrip("/"))):
-            return _forbidden(start_response, "路径越界")
+        raw_path = environ.get("PATH_INFO") or "/"
+        path_variants = _path_variants(raw_path)
+        for candidate in path_variants:
+            if not self._is_path_within(candidate):
+                return _forbidden(start_response, "路径越界")
 
         method = (environ.get("REQUEST_METHOD") or "GET").upper()
         if method in MUTATING_METHODS:
             if self.read_only:
                 return _forbidden(start_response, "WebDAV 处于只读模式")
-            targets = [path]
+
+            targets = list(path_variants)
             destination = environ.get("HTTP_DESTINATION")
             if destination:
-                targets.append(unquote(urlsplit(destination).path or "/"))
+                dest_variants = _path_variants(urlsplit(destination).path or "/")
+                for dest_candidate in dest_variants:
+                    if not self._is_path_within(dest_candidate):
+                        return _forbidden(start_response, "目标路径越界")
+                targets.extend(dest_variants)
+
             for target in targets:
-                if is_protected_dav_write(target):
+                if is_protected_dav_write(target, method=method):
                     return _forbidden(start_response, "禁止写入敏感目录")
 
         return self.app(environ, start_response)

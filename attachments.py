@@ -17,6 +17,48 @@ except ImportError:  # pragma: no cover - 脚本方式
     from vault_paths import is_within  # type: ignore[no-redef]
 
 IMAGE_SUFFIXES = {"png", "jpg", "jpeg", "gif", "webp"}
+BLOCKED_FILE_SUFFIXES = frozenset(
+    {
+        ".exe",
+        ".dll",
+        ".bat",
+        ".cmd",
+        ".com",
+        ".msi",
+        ".ps1",
+        ".vbs",
+        ".vbe",
+        ".scr",
+        ".pif",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".csh",
+        ".ksh",
+        ".command",
+        ".app",
+        ".dmg",
+        ".pkg",
+        ".deb",
+        ".rpm",
+        ".apk",
+        ".jar",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".jsx",
+        ".ts",
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".svg",
+        ".hta",
+        ".reg",
+        ".lnk",
+        ".url",
+        ".desktop",
+    }
+)
 _SAFE_NAME = re.compile(r"[^\w.\- ]+", re.UNICODE)
 
 
@@ -37,13 +79,21 @@ def detect_image(data: bytes) -> str:
     return ""
 
 
-def sanitize_filename(name: str, fallback: str = "file") -> str:
-    """只保留文件名本身，去掉路径、控制字符和可疑符号。"""
-    base = Path(str(name or "")).name
+def sanitize_filename(name: str, fallback: str = "file", max_len: int = 60) -> str:
+    """只保留文件名本身，去掉路径、控制字符和可疑符号，截断时保留扩展名。"""
+    base = Path(str(name or "").replace("\\", "/")).name
     base = _SAFE_NAME.sub("_", base).strip(" .")
     if not base:
-        base = fallback
-    return base[:60]
+        return fallback
+    if len(base) <= max_len:
+        return base
+    parsed = Path(base)
+    suffix = parsed.suffix
+    if suffix and len(suffix) <= 12 and len(suffix) < max_len:
+        stem_limit = max(1, max_len - len(suffix))
+        stem = parsed.stem[:stem_limit].rstrip(" .") or fallback
+        return stem + suffix
+    return base[:max_len]
 
 
 def save_attachment(
@@ -56,6 +106,7 @@ def save_attachment(
     """把附件写到 directory 下，返回实际路径。
 
     - ``forced_ext`` 非空时强制使用该扩展名（例如按文件头识别出的 png）；
+    - 普通文件会拦截可执行脚本/HTML/SVG 等高风险扩展名；
     - 文件名加时间戳 + 随机后缀，避免重名覆盖；
     - 写入前校验目标仍在笔记库内。
     """
@@ -63,15 +114,17 @@ def save_attachment(
     directory = Path(directory)
     if not is_within(root, directory):
         raise AttachmentError("附件目录越界")
-    directory.mkdir(parents=True, exist_ok=True)
 
     safe = sanitize_filename(filename)
-    stem = sanitize_filename(Path(safe).stem or "file")[:30]
+    stem = sanitize_filename(Path(safe).stem or "file")[:30].rstrip(" .") or "file"
     if forced_ext:
         suffix = "." + forced_ext.lower().lstrip(".")
     else:
-        suffix = Path(safe).suffix or ".bin"
+        suffix = Path(safe).suffix.lower() or ".bin"
+        if suffix in BLOCKED_FILE_SUFFIXES:
+            raise AttachmentError(f"出于安全考虑，拒绝保存 {suffix} 类型附件")
 
+    directory.mkdir(parents=True, exist_ok=True)
     unique = f"{stem}-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}{suffix}"
     target = directory / unique
     if not is_within(root, target):

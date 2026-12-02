@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.4.2
+
+### Security
+
+- **加固 WebDAV 敏感目录拦截**：`is_protected_dav_write` 先做 `posixpath.normpath` 规范化并拦截任意层级的 `.obsidian/plugins`、`.obsidian/community-plugins.json` 与 `.git`，修复 v1.4.1 子目录库（如 `/obsidian_vault/.obsidian/plugins/...`）、`/./.obsidian/...`、`/foo/../.obsidian/...` 以及 `MOVE`/`COPY` 直接替换 `.obsidian` 目录的绕过问题。
+- **`DavGuard` 补充 `HTTP_DESTINATION` 越界校验**，且可写模式同样显式启用 `FilesystemProvider(..., follow_symlinks=False)`；`/obsidian doctor` 同步检查挂载目录与工具读写目录的 `.obsidian/plugins`。
+- **路径校验真正拒绝 POSIX 绝对路径**：修正 `_normalize` 先去掉开头 `/` 导致 `is_absolute()` 失效的问题（`/etc/passwd` 现会直接抛出 `PathRejected`）。
+- **附件扩展名安全拦截**：普通文件附件拒绝 `.exe`/`.sh`/`.html`/`.svg`/`.js` 等高风险可执行与脚本扩展名；笔记写入失败时自动清理已落盘的孤儿附件。
+- **提示注入边界加固**：返回给 LLM 的笔记内容先转义其中的 `</obsidian_notes>` 闭合标签；`_is_loopback` 改用标准库 `ipaddress` 精确判断回环地址。
+
+### Fixed
+
+- **修复 IPv6 WebDAV 启动崩溃**：`_bind_addr()` 改为 Cheroot 期望的 `(host, port)` 二元组，避免 `::1`/`::` 触发 `ValueError: too many values to unpack`。
+- **修复同名含点笔记历史备份串台**：`_history_files` 与 `_prune_backups` 改用时间戳正则精确匹配，避免 `note.md` 撤销或清理备份时误伤 `note.v2.md`；`/obsidian undo` 恢复后立即失效索引缓存。
+- **修复附件长文件名丢失后缀与组件误判**：`sanitize_filename` 截断时保留扩展名（避免超过 60 字符的 PDF 变成 `.bin`）；`_message_attachment` 跳过语音/视频等非图片组件。
+- **修复并发与命令边界**：`_stop_webdav_service` 等待旧线程退出避免 `/obsidian restart` 竞态；`undo`/`rm`/`restore`/`delete` 统一加写锁，临时文件名加随机后缀，`_audit_sync` 加锁并确保父目录存在；`append` 校验累计文件大小上限；`cmd_obsidian` 改用 `split(maxsplit=2)` 保留路径连续空格；目录刷新与文件存在检查统一移出事件循环。
+- **优化 SQLite 全文索引**：升级为外部内容表（`content='notes'`）避免正文双份存储，索引包含 `path/title/body`（不再漏匹配文件名），支持 `unicode61` 检索，跳过 YAML frontmatter 提取真实标题，损坏的 `index.sqlite3` 在同步/重建时自动删库自愈。
+- **修复 `skills/academic-note-workflow/` 脚本与 CI**：`render_svg.py` 改用 `shutil.which` 并支持 `dpi` 参数，`plot_circuit.py` 清理未用导入与参数检查，`sync_note.py` 实现安全 UTF-8 原子写入并纳入 `ruff`；CI 安装 `requirements.txt` 运行真实 WebDAV 集成测试，并补全 `py_compile` 列表。
+
 ## 1.4.1
 
 ### Fixed

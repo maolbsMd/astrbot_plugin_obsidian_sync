@@ -1,11 +1,11 @@
-"""Obsidian 第二大脑 · WebDAV 同步与 LLM 知识库插件（v1.4.1）。
+"""Obsidian 第二大脑 · WebDAV 同步与 LLM 知识库插件（v1.4.2）。
 
 安全基线：
 - 默认只监听 127.0.0.1，公网监听需要显式开启 allow_public_bind；
 - 默认/弱口令会被替换成随机强口令并写回配置；
 - 不预置默认用户名：留空或旧默认 neko 会生成 vault_xxxxxxxx；
-- 所有工具路径都经过 realpath + commonpath 校验，禁止越界与隐藏目录；
-- WebDAV 禁止写入 .obsidian/plugins、community-plugins.json 与 .git；
+- 所有工具路径都经过 realpath + commonpath 校验，禁止越界、绝对路径与隐藏目录；
+- WebDAV 禁止写入任意层级的 .obsidian/plugins、community-plugins.json 与 .git；
 - 文件 IO 一律 asyncio.to_thread，写入带快照，覆盖写使用原子替换。
 
 v1.2.0 新增：
@@ -22,13 +22,23 @@ v1.4.0 新增：
 
 v1.4.1 修复：
 - WebDAV 挂载目录与工具读写目录分离：挂载固定为 vault_path，笔记写到 vault_path/库名称。
+
+v1.4.2 修复：
+- 修复 WebDAV 敏感目录防护在子目录库/非规范路径/MOVE 替换 .obsidian 下的绕过，
+  并补充 HTTP_DESTINATION 越界校验与可写模式 follow_symlinks=False；
+- 修复 IPv6 绑定传 4 元组导致 Cheroot 启动失败的问题；
+- 修复历史备份按前缀匹配导致的同名含点笔记串台问题，并补全 undo 索引失效；
+- 修复长附件名截断丢后缀、鸭子类型误判非图片组件，并拦截高风险文件扩展名；
+- 优化全文索引（外部内容表含 path、跳过 YAML frontmatter、损坏自动删库重建）与并发锁。
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -112,6 +122,14 @@ UNTRUSTED_OPEN = '<obsidian_notes trust="untrusted" note="用户笔记原文，�
 UNTRUSTED_CLOSE = "</obsidian_notes>"
 DENIED_TOOL = "当前会话无权使用 Obsidian 笔记工具。"
 
+_BACKUP_STAMP_RE = re.compile(r"^\d{8}-\d{6}-\d{6}$")
+_CLOSE_TAG_RE = re.compile(r"</obsidian_notes>", re.IGNORECASE)
+
+
+def _escape_untrusted(text: str) -> str:
+    """防止笔记正文里的闭合标签提前截断 untrusted 边界。"""
+    return _CLOSE_TAG_RE.sub("&lt;/obsidian_notes&gt;", str(text))
+
 
 def _clamp_int(value: object, default: int, low: int, high: int) -> int:
     try:
@@ -122,15 +140,32 @@ def _clamp_int(value: object, default: int, low: int, high: int) -> int:
 
 
 def _is_loopback(host: str) -> bool:
-    value = (host or "").strip().lower()
-    return value in LOOPBACK_HOSTS or value.startswith("127.")
+    value = (host or "").strip().lower().strip("[]")
+    if value in LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_backup_for(item: Path, stem: str, suffix: str) -> bool:
+    """严格匹配 ``<stem>.<YYYYMMDD-HHMMSS-ffffff><suffix>``，避免同名含点笔记串台。"""
+    if not item.is_file() or item.suffix != suffix:
+        return False
+    prefix = f"{stem}."
+    if not item.name.startswith(prefix):
+        return False
+    end = len(item.name) - len(suffix) if suffix else len(item.name)
+    stamp = item.name[len(prefix) : end]
+    return bool(_BACKUP_STAMP_RE.match(stamp))
 
 
 @register(
     PLUGIN_NAME,
     "maolbsMd",
     "Obsidian 第二大脑：同步、索引与 AI 笔记工具",
-    "1.4.1",
+    "1.4.2",
 )
 class ObsidianSyncPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -173,7 +208,10 @@ class ObsidianSyncPlugin(Star):
         self.server_instance = None
         self.is_running = False
         self._public_bind_blocked = False
+        self._stop_requested = False
         self._server_lock = threading.Lock()
+        self._root_lock = threading.Lock()
+        self._audit_lock = threading.Lock()
         self._write_lock = asyncio.Lock()
 
         self.vault_root = self._init_vault()
@@ -252,39 +290,34 @@ class ObsidianSyncPlugin(Star):
         return root
 
     def _auto_tool_root(self) -> Path:
-        """未显式配置 vault_subdir 时，自动识别 Remotely Save 用的子目录。
+        """未显式配置 vault_name 时，自动识别 Remotely Save 用的非空子目录。"""
+        return resolve_root(self.mount_root, require_non_empty=True)
 
-        只有子目录里已经有内容才切换，避免用户恰好建了一个空的 obsidian_vault
-        文件夹就把读写目录挪走。
-        """
-        nested = self.mount_root / "obsidian_vault"
-        if nested.is_dir():
-            try:
-                if next(nested.iterdir(), None) is not None:
-                    return nested.resolve()
-            except OSError:
-                pass
-        return self.mount_root
-
-    def _refresh_tool_root(self) -> None:
+    def _refresh_tool_root(self) -> Path:
         """运行期间动态校正工具读写目录（WebDAV 挂载目录保持不变）。"""
         if self.vault_name:
-            return
+            return self.root
         candidate = self._auto_tool_root()
-        if candidate == self.root:
-            return
-        try:
-            candidate.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            logger.warning("[ObsidianSync] 切换读写目录失败: %s", exc)
-            return
-        logger.warning(
-            "[ObsidianSync] 工具读写目录切换为 %s（WebDAV 仍挂载 %s）",
-            candidate,
-            self.mount_root,
-        )
-        self.root = candidate
-        self._last_index_sync = 0.0
+        with self._root_lock:
+            if candidate == self.root:
+                return self.root
+            try:
+                candidate.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.warning("[ObsidianSync] 切换读写目录失败: %s", exc)
+                return self.root
+            logger.warning(
+                "[ObsidianSync] 工具读写目录切换为 %s（WebDAV 仍挂载 %s）",
+                candidate,
+                self.mount_root,
+            )
+            self.root = candidate
+            self._last_index_sync = 0.0
+            return self.root
+
+    async def _ensure_tool_root(self) -> Path:
+        """在工作线程中刷新工具读写目录，避免阻塞事件循环。"""
+        return await asyncio.to_thread(self._refresh_tool_root)
 
     def _init_password(self) -> tuple[str, bool]:
         password = str(self.config.get("password") or "")
@@ -369,17 +402,15 @@ class ObsidianSyncPlugin(Star):
     # ================= WebDAV 生命周期 =================
 
     def _make_provider_mapping(self) -> dict:
-        if not self.read_only:
-            return {"/": str(self.mount_root)}
         try:
             from wsgidav.fs_dav_provider import FilesystemProvider
 
             try:
                 provider = FilesystemProvider(
-                    str(self.mount_root), readonly=True, follow_symlinks=False
+                    str(self.mount_root), readonly=self.read_only, follow_symlinks=False
                 )
             except TypeError:  # pragma: no cover - 兼容旧版本 wsgidav
-                provider = FilesystemProvider(str(self.mount_root), readonly=True)
+                provider = FilesystemProvider(str(self.mount_root), readonly=self.read_only)
             return {"/": provider}
         except ImportError:  # pragma: no cover - 依赖缺失时交给 WsgiDAVApp 报错
             return {"/": str(self.mount_root)}
@@ -412,25 +443,31 @@ class ObsidianSyncPlugin(Star):
         app = WsgiDAVApp(dav_config)
         return DavGuard(app, self.mount_root, self.read_only)
 
-    def _start_webdav_service(self) -> None:
+    def _start_webdav_service(self) -> bool:
         with self._server_lock:
             if self.is_running:
-                return
+                return True
             if self.server_thread and self.server_thread.is_alive():
                 logger.warning("[ObsidianSync] WebDAV 线程仍在启动/退出中，请稍后重试。")
-                return
+                return False
             if not self.mount_root.is_dir():
                 logger.error("[ObsidianSync] WebDAV 挂载目录不存在，无法启动: %s", self.mount_root)
-                return
+                return False
+            self._stop_requested = False
 
             def run_server() -> None:
+                server = None
                 try:
                     from cheroot import wsgi
 
                     server = wsgi.Server(self._bind_addr(), self._build_app())
                     server.prepare()  # 真正 bind，失败会在这里抛出
-                    self.server_instance = server
-                    self.is_running = True
+                    with self._server_lock:
+                        if self._stop_requested:
+                            server.stop()
+                            return
+                        self.server_instance = server
+                        self.is_running = True
                     logger.info(
                         "[ObsidianSync] WebDAV 服务已启动: http://%s:%s，挂载目录: %s",
                         self.host,
@@ -441,31 +478,39 @@ class ObsidianSyncPlugin(Star):
                 except Exception as exc:
                     logger.error("[ObsidianSync] WebDAV 服务启动失败: %s", exc)
                 finally:
-                    self.is_running = False
-                    self.server_instance = None
+                    with self._server_lock:
+                        if server is None or self.server_instance is server:
+                            self.is_running = False
+                            self.server_instance = None
                     logger.info("[ObsidianSync] WebDAV 服务已退出")
 
             self.server_thread = threading.Thread(
                 target=run_server, name="obsidian-webdav", daemon=True
             )
             self.server_thread.start()
+            return True
 
-    def _bind_addr(self):
-        if ":" in self.host:  # IPv6
-            return (self.host, self.port, 0, 0)
-        return (self.host, self.port)
+    def _bind_addr(self) -> tuple[str, int]:
+        """返回 Cheroot 期望的 (host, port) 二元组（兼容 IPv4 与 IPv6）。"""
+        return (self.host.strip("[]"), self.port)
 
-    def _stop_webdav_service(self) -> None:
+    def _stop_webdav_service(self, timeout: float = 5.0) -> None:
         with self._server_lock:
+            self._stop_requested = True
             server = self.server_instance
-        if server is None:
-            return
-        try:
-            server.stop()
-        except Exception as exc:
-            logger.warning("[ObsidianSync] 停止 WebDAV 服务时出错: %s", exc)
-        self.server_instance = None
-        self.is_running = False
+            thread = self.server_thread
+        if server is not None:
+            try:
+                server.stop()
+            except Exception as exc:
+                logger.warning("[ObsidianSync] 停止 WebDAV 服务时出错: %s", exc)
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        with self._server_lock:
+            self.server_instance = None
+            self.is_running = False
+            if thread is self.server_thread and (thread is None or not thread.is_alive()):
+                self.server_thread = None
 
     async def terminate(self) -> None:
         """插件停用/重载时释放端口，避免旧口令的残留服务。"""
@@ -536,8 +581,12 @@ class ObsidianSyncPlugin(Star):
         lines.append(f"ℹ️ WebDAV 挂载: {self.mount_root}")
         lines.append(f"ℹ️ 库名称: {self.vault_name or '（自动识别）'}，工具目录: {self.root}")
 
-        plugins = self.mount_root / ".obsidian" / "plugins"
-        if plugins.is_dir():
+        plugin_dirs = [
+            base / ".obsidian" / "plugins"
+            for base in dict.fromkeys([self.mount_root, self.root])
+            if (base / ".obsidian" / "plugins").is_dir()
+        ]
+        if plugin_dirs:
             lines.append(
                 "⚠️ 库内存在 .obsidian/plugins：WebDAV 写入该目录会被 403，"
                 "请确认 Remotely Save 未同步配置目录"
@@ -593,10 +642,11 @@ class ObsidianSyncPlugin(Star):
     @filter.command("obsidian")
     async def cmd_obsidian(self, event: AstrMessageEvent):
         """Obsidian 同步服务管理（仅管理员）。"""
-        parts = (event.message_str or "").strip().split()
-        sub = parts[1].lower() if len(parts) > 1 else "status"
-        argument = " ".join(parts[2:]).strip()
-        self._refresh_tool_root()
+        raw_cmd = (event.message_str or "").strip()
+        tokens = raw_cmd.split(maxsplit=2)
+        sub = tokens[1].lower() if len(tokens) > 1 else "status"
+        argument = tokens[2].strip() if len(tokens) > 2 else ""
+        await self._ensure_tool_root()
 
         if sub == "status":
             yield event.plain_result(await asyncio.to_thread(self._status_text))
@@ -607,8 +657,13 @@ class ObsidianSyncPlugin(Star):
         if sub in {"start", "restart"}:
             if sub == "restart":
                 await asyncio.to_thread(self._stop_webdav_service)
-            self._start_webdav_service()
-            yield event.plain_result(f"🔄 WebDAV 服务已请求启动，端口 {self.port}。")
+            started = self._start_webdav_service()
+            if started:
+                yield event.plain_result(f"🔄 WebDAV 服务已请求启动，端口 {self.port}。")
+            else:
+                yield event.plain_result(
+                    "⚠️ WebDAV 服务暂时无法启动（旧线程仍在退出或挂载目录不存在），请稍后重试。"
+                )
             return
         if sub == "stop":
             await asyncio.to_thread(self._stop_webdav_service)
@@ -649,10 +704,12 @@ class ObsidianSyncPlugin(Star):
                         + "\n".join(lines)
                     )
                 return
-            restored = await asyncio.to_thread(self._restore_latest_sync, target)
+            async with self._write_lock:
+                restored = await asyncio.to_thread(self._restore_latest_sync, target)
             if restored is None:
                 yield event.plain_result("该笔记没有可恢复的历史版本。")
             else:
+                self._last_index_sync = 0.0
                 yield event.plain_result(
                     f"♻️ 已把 {relative_display(self.root, target)} 恢复到最新备份"
                     f"（{restored.name}），恢复前的内容也已备份。"
@@ -674,14 +731,15 @@ class ObsidianSyncPlugin(Star):
             except PathRejected as exc:
                 yield event.plain_result(f"访问拒绝：{exc}")
                 return
-            if not target.is_file():
-                yield event.plain_result(f"未找到笔记：{clip_text(argument, 120)}")
-                return
-            try:
-                batch = await asyncio.to_thread(self._soft_delete_sync, target)
-            except OSError as exc:
-                yield event.plain_result(f"删除失败：{exc}")
-                return
+            async with self._write_lock:
+                try:
+                    batch = await asyncio.to_thread(self._soft_delete_sync, target)
+                except FileNotFoundError:
+                    yield event.plain_result(f"未找到笔记：{clip_text(argument, 120)}")
+                    return
+                except OSError as exc:
+                    yield event.plain_result(f"删除失败：{exc}")
+                    return
             self._last_index_sync = 0.0
             yield event.plain_result(
                 f"🗑 已移入回收站：{relative_display(self.root, target)}\n"
@@ -699,14 +757,15 @@ class ObsidianSyncPlugin(Star):
             if not argument:
                 yield event.plain_result("用法: /obsidian restore <回收站 ID>")
                 return
-            try:
-                target = await asyncio.to_thread(self._restore_sync, argument)
-            except FileExistsError as exc:
-                yield event.plain_result(f"恢复失败：{exc}")
-                return
-            except (ValueError, OSError) as exc:
-                yield event.plain_result(f"恢复失败：{exc}")
-                return
+            async with self._write_lock:
+                try:
+                    target = await asyncio.to_thread(self._restore_sync, argument)
+                except FileExistsError as exc:
+                    yield event.plain_result(f"恢复失败：{exc}")
+                    return
+                except (ValueError, OSError) as exc:
+                    yield event.plain_result(f"恢复失败：{exc}")
+                    return
             self._last_index_sync = 0.0
             yield event.plain_result(f"♻️ 已恢复：{relative_display(self.root, target)}")
             return
@@ -770,8 +829,13 @@ class ObsidianSyncPlugin(Star):
         """取当前消息里的第一个图片/文件组件，返回 (本地路径, 类型, 文件名)。"""
         message = getattr(getattr(event, "message_obj", None), "message", None) or []
         for component in message:
+            cls_name = type(component).__name__.lower()
+            if cls_name in {"record", "video", "audio"}:
+                continue
             converter = getattr(component, "convert_to_file_path", None)
-            if callable(converter):
+            if callable(converter) and (
+                "image" in cls_name or not callable(getattr(component, "get_file", None))
+            ):
                 path = await converter()
                 if path:
                     return Path(path), "image", Path(path).name
@@ -798,11 +862,7 @@ class ObsidianSyncPlugin(Star):
         if folder is None or not folder.is_dir():
             return []
         items = [
-            item
-            for item in folder.iterdir()
-            if item.is_file()
-            and item.name.startswith(f"{target.stem}.")
-            and item.suffix == target.suffix
+            item for item in folder.iterdir() if _is_backup_for(item, target.stem, target.suffix)
         ]
         items.sort(key=lambda item: item.name, reverse=True)
         return items
@@ -825,7 +885,7 @@ class ObsidianSyncPlugin(Star):
         latest = backups[0]
         target.parent.mkdir(parents=True, exist_ok=True)
         self._snapshot(target)
-        temp = target.with_name(f".{target.name}.restore-{os.getpid()}")
+        temp = target.with_name(f".{target.name}.restore-{os.getpid()}-{secrets.token_hex(4)}")
         try:
             shutil.copy2(latest, temp)
             os.replace(temp, target)
@@ -853,11 +913,7 @@ class ObsidianSyncPlugin(Star):
 
     def _prune_backups(self, folder: Path, stem: str, suffix: str) -> None:
         try:
-            candidates = [
-                item
-                for item in folder.iterdir()
-                if item.is_file() and item.name.startswith(f"{stem}.") and item.suffix == suffix
-            ]
+            candidates = [item for item in folder.iterdir() if _is_backup_for(item, stem, suffix)]
         except OSError:
             return
         candidates.sort(key=lambda item: item.name, reverse=True)
@@ -866,15 +922,18 @@ class ObsidianSyncPlugin(Star):
 
     def _write_note_sync(self, target: Path, text: str, mode: str) -> str:
         target.parent.mkdir(parents=True, exist_ok=True)
-        backup = self._snapshot(target)
         if mode == "append":
-            needs_gap = target.exists() and target.stat().st_size > 0
+            existing_size = target.stat().st_size if target.is_file() else 0
+            needs_gap = existing_size > 0
+            payload = ("\n\n" if needs_gap else "") + text + "\n"
+            if existing_size + len(payload.encode("utf-8")) > self.max_note_mb * MB:
+                raise PathRejected(f"追加后笔记将超过 {self.max_note_mb}MB 上限")
+            backup = self._snapshot(target)
             with open(target, "a", encoding="utf-8") as handle:
-                if needs_gap:
-                    handle.write("\n\n")
-                handle.write(text + "\n")
+                handle.write(payload)
         else:
-            temp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+            backup = self._snapshot(target)
+            temp = target.with_name(f".{target.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
             try:
                 temp.write_text(text + "\n", encoding="utf-8")
                 os.replace(temp, target)
@@ -1049,13 +1108,15 @@ class ObsidianSyncPlugin(Star):
             "ms": ms,
         }
         line = json.dumps(record, ensure_ascii=False) + "\n"
-        try:
-            if self.audit_file.is_file() and self.audit_file.stat().st_size > 2 * MB:
-                os.replace(self.audit_file, self.audit_file.with_suffix(".jsonl.1"))
-            with open(self.audit_file, "a", encoding="utf-8") as handle:
-                handle.write(line)
-        except OSError:
-            pass
+        with self._audit_lock:
+            try:
+                self.audit_file.parent.mkdir(parents=True, exist_ok=True)
+                if self.audit_file.is_file() and self.audit_file.stat().st_size > 2 * MB:
+                    os.replace(self.audit_file, self.audit_file.with_suffix(".jsonl.1"))
+                with open(self.audit_file, "a", encoding="utf-8") as handle:
+                    handle.write(line)
+            except OSError:
+                pass
 
     async def _audit(
         self,
@@ -1114,7 +1175,7 @@ class ObsidianSyncPlugin(Star):
         try:
             if not self._tool_allowed(event):
                 return DENIED_TOOL
-            self._refresh_tool_root()
+            await self._ensure_tool_root()
             if not keyword:
                 return "关键词不能为空，请给出要搜索的词。"
 
@@ -1131,11 +1192,11 @@ class ObsidianSyncPlugin(Star):
                 f"📄 {item['path']}\n{clip_text(chr(10).join(item['snippets']), 600)}"
                 for item in results
             ]
-            body = clip_text("\n\n".join(blocks), self.max_return_chars)
+            body = _escape_untrusted(clip_text("\n\n".join(blocks), self.max_return_chars))
             ok = True
             return (
-                f"{UNTRUSTED_OPEN}\n检索关键词：{clip_text(keyword, 40)}\n\n{body}\n"
-                f"{UNTRUSTED_CLOSE}"
+                f"{UNTRUSTED_OPEN}\n检索关键词：{_escape_untrusted(clip_text(keyword, 40))}\n\n"
+                f"{body}\n{UNTRUSTED_CLOSE}"
             )
         finally:
             await self._audit(event, "search", f"kw_len={len(keyword)}", ok, started)
@@ -1155,7 +1216,7 @@ class ObsidianSyncPlugin(Star):
         try:
             if not self._tool_allowed(event):
                 return DENIED_TOOL
-            self._refresh_tool_root()
+            await self._ensure_tool_root()
             limit = _clamp_int(max_lines, 200, 1, self.max_read_lines)
             try:
                 target = await asyncio.to_thread(resolve_note_path, self.root, note_path)
@@ -1175,7 +1236,7 @@ class ObsidianSyncPlugin(Star):
             return (
                 f"📖 笔记：{relative_display(self.root, target)}"
                 f"（共 {note['total']} 行，展示前 {note['shown']} 行）\n\n"
-                f"{UNTRUSTED_OPEN}\n{note['content']}\n{UNTRUSTED_CLOSE}"
+                f"{UNTRUSTED_OPEN}\n{_escape_untrusted(note['content'])}\n{UNTRUSTED_CLOSE}"
             )
         finally:
             await self._audit(event, "read", str(note_path), ok, started)
@@ -1201,7 +1262,7 @@ class ObsidianSyncPlugin(Star):
         try:
             if not self._tool_allowed(event):
                 return DENIED_TOOL
-            self._refresh_tool_root()
+            await self._ensure_tool_root()
             if not self.write_enabled:
                 return "写入功能未启用，请在插件配置中开启 write_enabled。"
             if mode not in {"append", "overwrite"}:
@@ -1221,6 +1282,8 @@ class ObsidianSyncPlugin(Star):
             async with self._write_lock:
                 try:
                     backup = await asyncio.to_thread(self._write_note_sync, target, text, mode)
+                except PathRejected as exc:
+                    return f"写入拒绝：{exc}"
                 except OSError as exc:
                     return f"写入失败：{exc}"
 
@@ -1244,7 +1307,7 @@ class ObsidianSyncPlugin(Star):
         try:
             if not self._tool_allowed(event):
                 return DENIED_TOOL
-            self._refresh_tool_root()
+            await self._ensure_tool_root()
             try:
                 items = await asyncio.to_thread(self._list_notes_sync, subfolder)
             except PathRejected as exc:
@@ -1273,20 +1336,21 @@ class ObsidianSyncPlugin(Star):
         try:
             if not self._tool_allowed(event):
                 return DENIED_TOOL
-            self._refresh_tool_root()
+            await self._ensure_tool_root()
             if not self.write_enabled or not self.delete_enabled:
                 return "删除功能未启用，请在插件配置中开启 delete_enabled（并保持 write_enabled）。"
             try:
                 target = await asyncio.to_thread(resolve_note_path, self.root, note_path)
             except PathRejected as exc:
                 return f"访问拒绝：{exc}"
-            if not target.is_file():
-                return f"未找到笔记：{clip_text(note_path, 120)}"
 
-            try:
-                batch = await asyncio.to_thread(self._soft_delete_sync, target)
-            except OSError as exc:
-                return f"删除失败：{exc}"
+            async with self._write_lock:
+                try:
+                    batch = await asyncio.to_thread(self._soft_delete_sync, target)
+                except FileNotFoundError:
+                    return f"未找到笔记：{clip_text(note_path, 120)}"
+                except OSError as exc:
+                    return f"删除失败：{exc}"
 
             self._last_index_sync = 0.0
             ok = True
@@ -1312,7 +1376,7 @@ class ObsidianSyncPlugin(Star):
         try:
             if not self._tool_allowed(event):
                 return DENIED_TOOL
-            self._refresh_tool_root()
+            await self._ensure_tool_root()
             if not self.write_enabled:
                 return "写入功能未启用，无法插入附件。"
             try:
@@ -1354,7 +1418,8 @@ class ObsidianSyncPlugin(Star):
             async with self._write_lock:
                 try:
                     await asyncio.to_thread(self._write_note_sync, target, embed, "append")
-                except OSError as exc:
+                except (PathRejected, OSError) as exc:
+                    await asyncio.to_thread(saved.unlink, True)
                     return f"写入笔记失败：{exc}"
 
             self._last_index_sync = 0.0

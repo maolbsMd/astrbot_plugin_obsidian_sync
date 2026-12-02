@@ -41,6 +41,20 @@ class AttachmentsTest(unittest.TestCase):
         self.assertEqual(sanitize_filename("../evil.png"), "evil.png")
         self.assertEqual(sanitize_filename(""), "file")
         self.assertNotIn("/", sanitize_filename("a/b:c.png"))
+        long_pdf = sanitize_filename("a" * 80 + ".pdf")
+        self.assertLessEqual(len(long_pdf), 60)
+        self.assertTrue(long_pdf.endswith(".pdf"))
+
+    def test_save_attachment_long_filename_preserves_suffix(self):
+        directory = self.root / "attachments"
+        saved = save_attachment(self.root, directory, b"%PDF-1.4", "x" * 80 + ".pdf")
+        self.assertEqual(saved.suffix, ".pdf")
+
+    def test_save_attachment_rejects_dangerous_extensions(self):
+        directory = self.root / "attachments"
+        for name in ("payload.exe", "page.html", "vector.svg", "run.sh", "evil.js"):
+            with self.assertRaises(AttachmentError):
+                save_attachment(self.root, directory, b"data", name)
 
     def test_save_attachment_unique(self):
         directory = self.root / "attachments"

@@ -58,6 +58,14 @@ class VaultPathsTest(unittest.TestCase):
         with self.assertRaises(PathRejected):
             resolve_note_path(self.root, "C:/Windows/win.ini")
 
+    def test_posix_absolute_path_rejected(self):
+        with self.assertRaises(PathRejected):
+            resolve_note_path(self.root, "/etc/passwd")
+        with self.assertRaises(PathRejected):
+            resolve_dir_path(self.root, "/etc")
+        with self.assertRaises(PathRejected):
+            resolve_root(self.root, "/etc")
+
     def test_backslash_normalized(self):
         target = resolve_note_path(self.root, "notes\\sub\\b")
         self.assertEqual(target, self.root / "notes" / "sub" / "b.md")
@@ -80,6 +88,9 @@ class VaultPathsTest(unittest.TestCase):
         nested = self.root / "obsidian_vault"
         nested.mkdir()
         self.assertEqual(resolve_root(self.root), nested.resolve())
+        self.assertEqual(resolve_root(self.root, require_non_empty=True), self.root.resolve())
+        (nested / "a.md").write_text("hi", encoding="utf-8")
+        self.assertEqual(resolve_root(self.root, require_non_empty=True), nested.resolve())
 
     def test_root_explicit_subdir(self):
         sub = self.root / "notes"
@@ -152,9 +163,18 @@ class VaultPathsTest(unittest.TestCase):
         self.assertTrue(is_protected_dav_write("/.obsidian/plugins/x/main.js"))
         self.assertTrue(is_protected_dav_write("/.obsidian/plugins"))
         self.assertTrue(is_protected_dav_write("/.obsidian/community-plugins.json"))
+        self.assertTrue(is_protected_dav_write("/obsidian_vault/.obsidian/plugins/x/main.js"))
+        self.assertTrue(is_protected_dav_write("/obsidian_vault/.obsidian/community-plugins.json"))
+        self.assertTrue(is_protected_dav_write("/./.obsidian/plugins/x/main.js"))
+        self.assertTrue(is_protected_dav_write("/.obsidian/./plugins/x/main.js"))
+        self.assertTrue(is_protected_dav_write("/foo/../.obsidian/plugins/x/main.js"))
+        self.assertTrue(is_protected_dav_write("/obsidian_vault/.obsidian", method="MOVE"))
+        self.assertTrue(is_protected_dav_write("/.obsidian", method="COPY"))
+        self.assertFalse(is_protected_dav_write("/obsidian_vault/.obsidian", method="MKCOL"))
         self.assertTrue(is_protected_dav_write("/notes/.git/hooks/pre-commit"))
         self.assertTrue(is_protected_dav_write(".obsidian\\plugins\\x.js"))
         self.assertFalse(is_protected_dav_write("/.obsidian/app.json"))
+        self.assertFalse(is_protected_dav_write("/obsidian_vault/.obsidian/app.json"))
         self.assertFalse(is_protected_dav_write("/notes/plugins/x.js"))
 
 

@@ -80,6 +80,44 @@ class DavGuardTest(unittest.TestCase):
         )
         self.assertTrue(status.startswith("403"))
 
+    def test_nested_vault_plugin_upload_blocked(self):
+        status, _ = call_guard(self.guard, "/obsidian_vault/.obsidian/plugins/x/main.js", "PUT")
+        self.assertTrue(status.startswith("403"))
+        self.assertFalse(self.app.called)
+
+    def test_non_normalized_plugin_upload_blocked(self):
+        for path in (
+            "/./.obsidian/plugins/x/main.js",
+            "/.obsidian/./plugins/x/main.js",
+            "/foo/../.obsidian/plugins/x/main.js",
+        ):
+            status, _ = call_guard(self.guard, path, "PUT")
+            self.assertTrue(status.startswith("403"), path)
+
+    def test_move_replacing_obsidian_dir_blocked(self):
+        status, _ = call_guard(
+            self.guard,
+            "/staging",
+            "MOVE",
+            destination="http://example.com/obsidian_vault/.obsidian",
+        )
+        self.assertTrue(status.startswith("403"))
+        self.assertFalse(self.app.called)
+
+    def test_mkcol_obsidian_dir_allowed(self):
+        status, _ = call_guard(self.guard, "/obsidian_vault/.obsidian", "MKCOL")
+        self.assertTrue(status.startswith("200"))
+
+    def test_move_destination_escape_blocked(self):
+        status, _ = call_guard(
+            self.guard,
+            "/notes/a.md",
+            "MOVE",
+            destination="http://example.com/../../outside.md",
+        )
+        self.assertTrue(status.startswith("403"))
+        self.assertFalse(self.app.called)
+
     def test_read_only_blocks_write(self):
         guard = DavGuard(self.app, self.root, read_only=True)
         status, _ = call_guard(guard, "/notes/a.md", "PUT")

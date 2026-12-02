@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -19,30 +20,39 @@ class PathRejected(ValueError):
 
 
 def _normalize(rel: str) -> str:
-    """统一分隔符、去掉开头的斜杠、折叠重复斜杠。"""
+    """统一分隔符并折叠重复斜杠（保留开头斜杠以便拒绝绝对路径）。"""
     text = str(rel or "").strip().replace("\\", "/")
-    text = text.lstrip("/")
     while "//" in text:
         text = text.replace("//", "/")
     return text
 
 
-def is_protected_dav_write(path: str) -> bool:
-    """WebDAV 写入保护：拦截 Obsidian 插件目录与 git hooks。
+def is_protected_dav_write(path: str, method: str = "") -> bool:
+    """WebDAV 写入保护：拦截任意层级的 Obsidian 插件目录与 git 目录。
 
     `.obsidian/plugins/` 与 `.obsidian/community-plugins.json` 可以让客户端
-    在下一次启动 Obsidian 时自动加载任意 JS，因此必须禁止远程写入。
+    在下一次启动 Obsidian 时自动加载任意 JS，因此必须禁止远程写入；
+    同时禁止通过 MOVE/COPY/PUT 直接替换 `.obsidian` 目录本身。
     """
-    parts = [part for part in str(path or "").replace("\\", "/").split("/") if part]
+    raw = str(path or "").replace("\\", "/").strip()
+    if not raw:
+        return False
+    normalized = posixpath.normpath("/" + raw.lstrip("/"))
+    parts = [part.lower() for part in normalized.split("/") if part and part != "."]
     if not parts:
         return False
-    lowered = [part.lower() for part in parts]
-    if ".git" in lowered:
+    if ".git" in parts:
         return True
-    if lowered[0] == ".obsidian":
-        if len(lowered) >= 2 and lowered[1] == "plugins":
-            return True
-        if len(lowered) == 2 and lowered[1] == "community-plugins.json":
+
+    verb = (method or "").strip().upper()
+    for idx, part in enumerate(parts):
+        if part != ".obsidian":
+            continue
+        if idx == len(parts) - 1:
+            if verb in {"MOVE", "COPY", "PUT"}:
+                return True
+            continue
+        if parts[idx + 1] in {"plugins", "community-plugins.json"}:
             return True
     return False
 
@@ -68,16 +78,17 @@ def is_within(root: Path, target: Path) -> bool:
         return False
 
 
-def resolve_root(vault_root: Path, subdir: str = "") -> Path:
+def resolve_root(vault_root: Path, subdir: str = "", require_non_empty: bool = False) -> Path:
     """返回实际读写根目录。
 
     ``subdir`` 为空时，若 ``vault_root/obsidian_vault`` 已存在则使用它
     （兼容 Remotely Save 把库建在子目录的情况），否则使用 vault_root 本身。
+    ``require_non_empty`` 为 True 时仅在子目录已有内容时才切换。
     """
     root = Path(vault_root).expanduser().resolve()
     sub = _normalize(subdir)
     if sub:
-        if Path(sub).is_absolute() or (len(sub) > 1 and sub[1] == ":"):
+        if sub.startswith("/") or Path(sub).is_absolute() or (len(sub) > 1 and sub[1] == ":"):
             raise PathRejected("vault_subdir 不接受绝对路径")
         if ".." in Path(sub).parts:
             raise PathRejected("vault_subdir 不允许包含 ..")
@@ -87,7 +98,13 @@ def resolve_root(vault_root: Path, subdir: str = "") -> Path:
         return candidate
     nested = root / "obsidian_vault"
     if nested.is_dir():
-        return nested.resolve()
+        if not require_non_empty:
+            return nested.resolve()
+        try:
+            if next(nested.iterdir(), None) is not None:
+                return nested.resolve()
+        except OSError:
+            pass
     return root
 
 
@@ -104,7 +121,7 @@ def ensure_md(rel: str) -> str:
 
 
 def _reject_unsafe(rel: str, allow_hidden: bool) -> None:
-    if Path(rel).is_absolute() or (len(rel) > 1 and rel[1] == ":"):
+    if rel.startswith("/") or Path(rel).is_absolute() or (len(rel) > 1 and rel[1] == ":"):
         raise PathRejected("不接受绝对路径")
     if ".." in Path(rel).parts:
         raise PathRejected("路径越界")
