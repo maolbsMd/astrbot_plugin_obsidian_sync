@@ -16,7 +16,7 @@
 - **修复同名含点笔记历史备份串台**：`_history_files` 与 `_prune_backups` 改用时间戳正则精确匹配，避免 `note.md` 撤销或清理备份时误伤 `note.v2.md`；`/obsidian undo` 恢复后立即失效索引缓存。
 - **修复附件长文件名丢失后缀与组件误判**：`sanitize_filename` 截断时保留扩展名（避免超过 60 字符的 PDF 变成 `.bin`）；`_message_attachment` 跳过语音/视频等非图片组件。
 - **修复并发与命令边界**：`_stop_webdav_service` 等待旧线程退出避免 `/obsidian restart` 竞态；`undo`/`rm`/`restore`/`delete` 统一加写锁，临时文件名加随机后缀，`_audit_sync` 加锁并确保父目录存在；`append` 校验累计文件大小上限；`cmd_obsidian` 改用 `split(maxsplit=2)` 保留路径连续空格；目录刷新与文件存在检查统一移出事件循环。
-- **优化 SQLite 全文索引**：升级为外部内容表（`content='notes'`）避免正文双份存储，索引包含 `path/title/body`（不再漏匹配文件名），支持 `unicode61` 检索，跳过 YAML frontmatter 提取真实标题，损坏的 `index.sqlite3` 在同步/重建时自动删库自愈。
+- **优化 SQLite 全文索引**：升级为外部内容表（`content='notes'`）避免正文双份存储，索引包含 `path/title/body`（不再漏匹配文件名），支持 `unicode61` 检索，跳过 YAML frontmatter 提取真实标题，损坏的 `index.sqlite3` 在同步/重建时自动删库自愈；修复刚开机低 `time.monotonic()` 环境下 `_last_index_sync = 0.0` 无法触发刷新以及 `undo` 保留旧 `mtime` 导致增量索引/同步漏检的问题。
 - **修复 `skills/academic-note-workflow/` 脚本与 CI**：`render_svg.py` 改用 `shutil.which` 并支持 `dpi` 参数，`plot_circuit.py` 清理未用导入与参数检查，`sync_note.py` 实现安全 UTF-8 原子写入并纳入 `ruff`；CI 安装 `requirements.txt` 运行真实 WebDAV 集成测试，并补全 `py_compile` 列表。
 
 ## 1.4.1

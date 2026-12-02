@@ -13,6 +13,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_REPO_ROOT))
@@ -564,6 +565,21 @@ class PluginInitTest(unittest.TestCase):
         self.assertIn("恢复到最新备份", outputs[0])
         self.assertIn("my  note.md", outputs[1])
         self.assertNotIn("my  note.md", outputs[2])
+
+    def test_index_invalidation_works_when_system_uptime_is_low(self):
+        # 模拟刚开机的 Linux 主机：time.monotonic() < index_refresh_seconds (60s)
+        with mock.patch.object(plugin_module.time, "monotonic", return_value=12.0):
+            asyncio.run(
+                self.plugin.write_obsidian_note(_Event(), "boot.md", "初始词aaa", "overwrite")
+            )
+            first = asyncio.run(self.plugin.search_obsidian_notes(_Event(), "初始词aaa"))
+            self.assertIn("boot.md", first)
+
+            asyncio.run(
+                self.plugin.write_obsidian_note(_Event(), "boot.md", "更新词bbb", "overwrite")
+            )
+            second = asyncio.run(self.plugin.search_obsidian_notes(_Event(), "更新词bbb"))
+            self.assertIn("boot.md", second)
 
     def test_append_enforces_cumulative_size_limit(self):
         self.plugin.max_note_mb = 1

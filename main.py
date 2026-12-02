@@ -1092,6 +1092,7 @@ class ObsidianSyncPlugin(Star):
     def _ensure_index(self) -> None:
         fresh_enough = (
             self.index_refresh_seconds > 0
+            and self._last_index_sync > 0.0
             and self.index_db.is_file()
             and time.monotonic() - self._last_index_sync < self.index_refresh_seconds
         )
